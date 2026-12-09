@@ -165,9 +165,82 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
     Ok(Report { rows, values, total })
 }
 
-// ---- 待实现 ----
+// ---- 热路径实现 ----
 
-/// 返回 (行数, 数值个数, 加权总和)；错误码见 Code。
+/// 单次扫描列式变长整数块。
+///
+/// 设计要点：
+/// - 零堆分配、零暂存缓冲：直接在 `data` 切片上维护游标逐字节解码
+///   LEB128，不经过 `Vec` 中转，也不构造二维网格；
+/// - 整数和用 `i128` 精确累加（条数上限 1_048_576，每项为 i64，
+///   绝对和上界约 2^83，远小于 i128 范围），最后只做一次
+///   `i128 -> f64` 转换与尺度乘法，避免顺序 f64 累加在近抵消病态
+///   数值下吞掉小扰动；
+/// - 错误判定与 [`baseline`] 完全对齐：头部不足 / 中途 EOF 为
+///   [`Code::Truncated`]，第 10 个字节仍带续位为
+///   [`Code::VarintTooLong`]，声明条数超限为 [`Code::TooLarge`]，
+///   按声明条数解完仍有剩余字节为 [`Code::CountMismatch`]。
 pub fn scan(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    if data.len() < 16 {
+        return Err(Code::Truncated);
+    }
+    let rows = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let cols = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let scale = f64::from_le_bytes([
+        data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+    ]);
+    let count = rows.saturating_mul(cols);
+    if count > MAX_VALUES {
+        return Err(Code::TooLarge);
+    }
+
+    let mut pos = 16usize;
+    let len = data.len();
+    let mut sum: i128 = 0;
+
+    for _ in 0..count {
+        let mut raw: u64 = 0;
+        let mut shift: u32 = 0;
+        let mut byte_idx: u32 = 0;
+
+        // 解码一个 LEB128/zigzag 整数。所有切片访问前都先做长度检查，
+        // 移位量只可能是 0..=63，不会越界或溢出。
+        loop {
+            if pos >= len {
+                return Err(Code::Truncated);
+            }
+            let b = data[pos];
+            pos += 1;
+
+            if byte_idx == 10 {
+                return Err(Code::VarintTooLong);
+            }
+            raw |= ((b & 0x7f) as u64) << shift;
+
+            if b & 0x80 == 0 {
+                break;
+            }
+            // u64 的 LEB128 最多 10 字节：若第 10 个字节仍带续位，
+            // 与 baseline 在 staged.len() >= 10 处的判定一致。
+            if byte_idx == 9 {
+                return Err(Code::VarintTooLong);
+            }
+            shift += 7;
+            byte_idx += 1;
+        }
+
+        // 与 baseline 逐位相同的 zigzag 解码。
+        let value = ((raw >> 1) as i64) ^ -((raw & 1) as i64);
+        sum += value as i128;
+    }
+
+    if pos != len {
+        return Err(Code::CountMismatch);
+    }
+
+    Ok(Report {
+        rows,
+        values: count as u64,
+        total: (sum as f64) * scale,
+    })
 }
